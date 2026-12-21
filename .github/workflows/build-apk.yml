@@ -1,0 +1,91 @@
+name: Build JAIDI GALLERY APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Auto-detect & prepare Android project
+        id: locate
+        shell: bash
+        run: |
+          set -e
+          # If a raw ZIP was uploaded instead of extracted files, unzip automatically
+          if [ ! -f "settings.gradle" ] && ls *.zip >/dev/null 2>&1; then
+            ZIP_FILE=$(ls *.zip | head -n 1)
+            echo "Extracting uploaded ZIP: $ZIP_FILE"
+            unzip -o "$ZIP_FILE" -d _jaidi_extracted
+          fi
+
+          # If pushed directly from AI Studio web workspace, build dist/ and copy into Android assets
+          if [ -f "package.json" ] && [ -f "scripts/prepare-android-assets.mjs" ]; then
+            echo "Building web assets for Android WebView..."
+            npm install --no-audit --no-fund
+            npm run build
+            node scripts/prepare-android-assets.mjs
+          fi
+
+          # Locate settings.gradle anywhere up to 4 levels deep
+          SETTINGS=$(find . -maxdepth 4 -name "settings.gradle" -not -path "*/node_modules/*" | head -n 1)
+          if [ -z "$SETTINGS" ]; then
+            echo "ERROR: settings.gradle not found in repository!"
+            find . -maxdepth 3 -not -path "*/.git/*" -not -path "*/node_modules/*"
+            exit 1
+          fi
+          PROJECT_DIR=$(dirname "$SETTINGS")
+          echo "Detected Gradle root: $PROJECT_DIR"
+          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Ensure Android SDK API 35
+        shell: bash
+        run: |
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
+          SDKMANAGER=$(find "$SDK_DIR/cmdline-tools" -name "sdkmanager" 2>/dev/null | head -n 1)
+          if [ -n "$SDKMANAGER" ]; then
+            yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+            if [ ! -d "$SDK_DIR/platforms/android-35" ]; then
+              "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0"
+            fi
+          fi
+
+      - name: Install Gradle 8.7
+        shell: bash
+        run: |
+          set -e
+          curl -sSL https://services.gradle.org/distributions/gradle-8.7-bin.zip -o /tmp/gradle-8.7.zip
+          unzip -q -o /tmp/gradle-8.7.zip -d /opt
+          rm -f /tmp/gradle-8.7.zip
+          echo "/opt/gradle-8.7/bin" >> "$GITHUB_PATH"
+
+      - name: Build Debug APK
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: |
+          set -o pipefail
+          gradle assembleDebug --no-daemon --stacktrace 2>&1 | tee gradle-build.log || {
+            echo "=== GRADLE FAILURE TAIL ==="
+            tail -n 120 gradle-build.log
+            exit 1
+          }
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: JAIDI-GALLERY-v1.0-debug-apk
+          path: ${{ steps.locate.outputs.project_dir }}/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
